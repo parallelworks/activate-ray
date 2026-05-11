@@ -138,52 +138,65 @@ echo "  - HOSTNAME: $(cat HOSTNAME)"
 echo "  - SESSION_PORT: $(cat SESSION_PORT)"
 
 # =============================================================================
-# Stop any existing Ray processes
+# Stop any existing Ray processes and wipe stale state.
+# /tmp/ray must be cleared too — leftover GCS/raylet sockets from a previous
+# session can resurface as duplicate DEAD nodes on the new dashboard.
 # =============================================================================
 ray stop --force 2>/dev/null || true
+rm -rf /tmp/ray/* 2>/dev/null || true
 
 # =============================================================================
 # Start Ray cluster
+#
+# This script is submitted via sbatch/qsub and runs only on the head node.
+# Workers are started exclusively via SSH from here, so each physical worker
+# registers with Ray exactly once. Do not add a worker-self-start branch —
+# duplicate registrations show up as ghost nodes on the dashboard.
 # =============================================================================
-if [[ "$(hostname)" == "${HEAD_NODE}"* ]] || [[ "$(hostname -s)" == "${HEAD_NODE}"* ]]; then
-    echo "Starting Ray HEAD on $(hostname)..."
-    ray start --head \
-        --port=${RAY_PORT} \
-        --dashboard-host=0.0.0.0 \
-        --dashboard-port=${DASHBOARD_PORT} \
-        ${RESOURCE_ARGS}
+CURRENT_HOST_SHORT="$(hostname -s)"
+HEAD_NODE_SHORT="${HEAD_NODE%%.*}"
 
-    sleep 5
-
-    # Start workers on other nodes if multi-node
-    if [ ${NUM_NODES} -gt 1 ]; then
-        WORKER_NODES=$(echo "${NODELIST}" | tail -n +2)
-        for node in ${WORKER_NODES}; do
-            echo "Starting Ray WORKER on ${node}..."
-            # Use SSH to start workers - preserve CUDA environment for GPU detection
-            ssh -o StrictHostKeyChecking=no ${node} \
-                "export PATH='${PATH}'; \
-                 export LD_LIBRARY_PATH='${LD_LIBRARY_PATH:-}'; \
-                 source ${VENV_DIR}/bin/activate && \
-                 echo 'Worker GPU check:' && nvidia-smi -L 2>/dev/null || echo 'No GPUs visible'; \
-                 ray stop --force 2>/dev/null || true; \
-                 ray start --address=${HEAD_NODE_IP}:${RAY_PORT} ${RESOURCE_ARGS}" &
-        done
-        wait
-        echo "All worker start commands issued"
-    fi
-
-    sleep 5
-    echo ""
-    echo "Cluster Status:"
-    ray status || true
-
-else
-    echo "This node ($(hostname)) is a worker, waiting for head..."
-    sleep 10
-    echo "Starting Ray WORKER on $(hostname)..."
-    ray start --address=${HEAD_NODE_IP}:${RAY_PORT} ${RESOURCE_ARGS}
+if [[ "${CURRENT_HOST_SHORT}" != "${HEAD_NODE_SHORT}" ]]; then
+    echo "ERROR: start.sh is running on $(hostname) but the head node is ${HEAD_NODE}."
+    echo "This script must only run on the head node; workers are started via SSH."
+    exit 1
 fi
+
+echo "Starting Ray HEAD on $(hostname)..."
+ray start --head \
+    --port=${RAY_PORT} \
+    --dashboard-host=0.0.0.0 \
+    --dashboard-port=${DASHBOARD_PORT} \
+    --node-ip-address=${HEAD_NODE_IP} \
+    ${RESOURCE_ARGS}
+
+sleep 5
+
+# Start workers on other nodes if multi-node
+if [ ${NUM_NODES} -gt 1 ]; then
+    WORKER_NODES=$(echo "${NODELIST}" | tail -n +2)
+    for node in ${WORKER_NODES}; do
+        echo "Starting Ray WORKER on ${node}..."
+        # SSH-launched workers register exactly once. Clean /tmp/ray before
+        # start so stale state from a previous session can't surface as a
+        # duplicate DEAD node on the dashboard.
+        ssh -o StrictHostKeyChecking=no ${node} \
+            "export PATH='${PATH}'; \
+             export LD_LIBRARY_PATH='${LD_LIBRARY_PATH:-}'; \
+             source ${VENV_DIR}/bin/activate && \
+             echo 'Worker GPU check:' && nvidia-smi -L 2>/dev/null || echo 'No GPUs visible'; \
+             ray stop --force 2>/dev/null || true; \
+             rm -rf /tmp/ray/* 2>/dev/null || true; \
+             ray start --address=${HEAD_NODE_IP}:${RAY_PORT} ${RESOURCE_ARGS}" &
+    done
+    wait
+    echo "All worker start commands issued"
+fi
+
+sleep 5
+echo ""
+echo "Cluster Status:"
+ray status || true
 
 echo ""
 echo "=============================================="
